@@ -1,0 +1,339 @@
+"use client";
+import { useEffect, useRef, useState } from "react";
+
+// MediaPipe face oval → depth-occlusion fan triangles
+const OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+    397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+    172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+const OCC_IDX = OVAL.flatMap((v, i) => [4, v, OVAL[(i + 1) % OVAL.length]]);
+
+// Webcam-match FOV; dist formula keeps 1 world-unit = 1 pixel at Z=0
+const FOV = 35;
+
+let _T = null; // Three.js cached after first import
+
+function makePerspectiveCam(T, W, H) {
+    const dist = H / (2 * Math.tan((FOV * Math.PI) / 360));
+    const cam = new T.PerspectiveCamera(FOV, W / H, 0.1, dist * 10);
+    cam.position.set(0, 0, dist);
+    cam.lookAt(0, 0, 0);
+    return { cam, dist };
+}
+
+// ── Scene init ─────────────────────────────────────────────────────────────────
+async function initScene(canvas, glbUrl) {
+    const T = _T = await import("three");
+    const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
+
+    const W = canvas.width || 1280, H = canvas.height || 720;
+
+    const renderer = new T.WebGLRenderer({ canvas, alpha: true, antialias: true, premultipliedAlpha: false });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.4;
+    renderer.outputColorSpace = T.SRGBColorSpace;
+    renderer.setClearColor(0, 0);
+
+    // Perspective camera — objects at Z=0 map 1:1 to pixels
+    const { cam, dist } = makePerspectiveCam(T, W, H);
+    const scene = new T.Scene();
+
+    const amb = new T.AmbientLight(0xffffff, 0.5); scene.add(amb);
+    const key = new T.DirectionalLight(0xfff5e0, 3.0); key.position.set(-1, -0.5, 2); scene.add(key);
+    const fil = new T.DirectionalLight(0xd0e8ff, 1.2); fil.position.set(1, 0.5, 1); scene.add(fil);
+    const top = new T.DirectionalLight(0xffffff, 0.6); top.position.set(0, 1, 0.5); scene.add(top);
+
+    const gltf = await new GLTFLoader().loadAsync(glbUrl);
+    const model = gltf.scene;
+
+    // Frame half-width in GLB world-units (from Blender bounding-box)
+    const FRAME_FULL_W = 0.0487 * 2; // 0.0974
+    model.userData.FRAME_FULL_W = FRAME_FULL_W;
+
+    model.traverse(child => {
+        if (!child.isMesh) return;
+        child.renderOrder = 1; // render after occluder
+        const n = child.name.toLowerCase();
+        if (n.includes("glass")) {
+            child.material = new T.MeshPhysicalMaterial({
+                color: new T.Color(0x1a1208),
+                metalness: 0.05, roughness: 0.04,
+                transparent: true, opacity: 0.78,
+                side: T.DoubleSide, depthWrite: false,
+                envMapIntensity: 1.5,
+            });
+        } else {
+            child.material = new T.MeshPhysicalMaterial({
+                color: new T.Color(0x0a0806),
+                metalness: 0.90, roughness: 0.18,
+                envMapIntensity: 1.8,
+            });
+        }
+    });
+    scene.add(model);
+
+    // Invisible depth-occlusion mesh — hides the far temple arm on head turns
+    const occGeo = new T.BufferGeometry();
+    occGeo.setIndex(OCC_IDX);
+    occGeo.setAttribute("position", new T.BufferAttribute(new Float32Array(478 * 3), 3));
+    const occ = new T.Mesh(occGeo,
+        new T.MeshBasicMaterial({ colorWrite: false, depthWrite: true, side: T.DoubleSide }));
+    occ.renderOrder = 0; // render BEFORE glasses
+    occ.frustumCulled = false;
+    scene.add(occ);
+
+    return { renderer, scene, cam, model, occ, dist };
+}
+
+// ── Per-frame render ───────────────────────────────────────────────────────────
+function frame({ renderer, scene, cam, model, occ }, L, W, H, p) {
+    if (renderer.domElement.width !== W || renderer.domElement.height !== H) {
+        renderer.setSize(W, H, false);
+        cam.aspect = W / H;
+        cam.updateProjectionMatrix();
+    }
+
+    const T = _T;
+
+    // A. ANCHOR: Landmark 168 is the nose bridge — the skull's rotation center
+    const bridge = L[168];
+    const bx = bridge.x * W - W / 2;
+    const by = -(bridge.y * H - H / 2); // flip Y: MP is top-down, Three.js is Y-up
+    const bz = bridge.z * -W;           // MP Z is relative to width, negate for Three.js depth
+
+    // B. SCALE: auto-fit to temple-to-temple face width with a fine-tune multiplier
+    // 0.82 accounts for glasses lens span being narrower than the full temple-to-temple distance
+    const faceWidth = Math.abs(L[454].x - L[234].x) * W;
+    model.scale.setScalar((faceWidth / model.userData.FRAME_FULL_W) * 0.82 * p.scale);
+
+    // C. ROTATION via head coordinate system
+    // MediaPipe: Y is top-down, Z negative = toward camera.
+    // Three.js: Y is up, Z positive = toward camera. Negate both.
+    const toVec = (idx) => new T.Vector3(L[idx].x, -L[idx].y, -L[idx].z);
+    // Right: left-eye → right-eye (positive X in Three.js)
+    const rightVec = new T.Vector3().subVectors(toVec(263), toVec(33)).normalize();
+    // Up: nose-tip → forehead (positive Y in Three.js after Y-flip)
+    const upVec = new T.Vector3().subVectors(toVec(10), toVec(4)).normalize();
+    // Forward: cross product gives the direction the face is pointing (toward camera = +Z)
+    const forwardVec = new T.Vector3().crossVectors(rightVec, upVec).normalize();
+    const mat = new T.Matrix4();
+    mat.makeBasis(rightVec, upVec, forwardVec);
+    model.rotation.setFromRotationMatrix(mat);
+
+    // D. POSITION: anchor + manual fine-tune offsets
+    model.position.set(bx + p.xShift, by + p.yShift, bz + p.zDepth);
+
+    // OCCLUDER: match each landmark's world position so far arm is depth-culled
+    const pa = occ.geometry.attributes.position.array;
+    for (let i = 0; i < L.length && i < 478; i++) {
+        pa[i * 3] = L[i].x * W - W / 2;
+        pa[i * 3 + 1] = -(L[i].y * H - H / 2);
+        pa[i * 3 + 2] = L[i].z * -W;
+    }
+    occ.geometry.attributes.position.needsUpdate = true;
+
+    renderer.render(scene, cam);
+}
+
+// ── Component ──────────────────────────────────────────────────────────────────
+export default function SunglassesFilter() {
+    const vRef = useRef(), cRef = useRef(), thRef = useRef(), fmRef = useRef(), rafRef = useRef();
+    const testCRef = useRef(), testImgRef = useRef();
+    const [status, setStatus] = useState("Loading model…");
+    const [on, setOn] = useState(false);
+    const [testPhotoUrl, setTestPhotoUrl] = useState(null);
+    const [testStatus, setTestStatus] = useState("");
+
+    const DEFAULTS = { scale: 0.6, xShift: 0, yShift: 0, zDepth: 0 };
+    const [p, setP] = useState(DEFAULTS);
+    const paramsRef = useRef(DEFAULTS);
+    paramsRef.current = p;
+
+    const photoFmRef = useRef(null);
+
+    async function getPhotoFm() {
+        if (photoFmRef.current) return photoFmRef.current;
+        const { FaceMesh } = await import("@mediapipe/face_mesh");
+        const fm = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/${f}` });
+        fm.setOptions({ maxNumFaces: 2, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+        photoFmRef.current = fm;
+        return fm;
+    }
+
+    async function handlePhotoTest(e) {
+        const file = e.target.files[0];
+        if (!file || !thRef.current) return;
+        const url = URL.createObjectURL(file);
+        setTestPhotoUrl(url);
+        setTestStatus("Initialising detector…");
+
+        const img = new Image();
+        img.onload = async () => {
+            const W = img.naturalWidth, H = img.naturalHeight;
+            testCRef.current.width = W;
+            testCRef.current.height = H;
+
+            const T = _T;
+            const { scene, model, occ } = thRef.current;
+
+            const testRenderer = new T.WebGLRenderer({ canvas: testCRef.current, alpha: true, antialias: true });
+            testRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+            testRenderer.toneMapping = T.ACESFilmicToneMapping;
+            testRenderer.toneMappingExposure = 1.4;
+            testRenderer.outputColorSpace = T.SRGBColorSpace;
+            testRenderer.setClearColor(0, 0);
+            testRenderer.setSize(W, H, false);
+
+            const { cam: testCam } = makePerspectiveCam(T, W, H);
+
+            setTestStatus("Detecting face…");
+            const fm = await getPhotoFm();
+            fm.onResults(r => {
+                const faces = r.multiFaceLandmarks ?? [];
+                if (faces.length > 0) {
+                    model.visible = occ.visible = true;
+                    frame({ renderer: testRenderer, scene, cam: testCam, model, occ }, faces[0], W, H, paramsRef.current);
+                    setTestStatus("✅ Face detected — glasses positioned!");
+                } else {
+                    model.visible = occ.visible = false;
+                    testRenderer.render(scene, testCam);
+                    setTestStatus("⚠️ No face detected — try a well-lit front-facing photo");
+                }
+            });
+            await fm.send({ image: img });
+        };
+        img.src = url;
+    }
+
+    useEffect(() => {
+        let dead = false;
+        (async () => {
+            const sc = await initScene(cRef.current, '/assets/rayban.glb');
+            if (dead) return;
+            thRef.current = sc;
+            setStatus("Starting camera…");
+
+            const { FaceMesh } = await import("@mediapipe/face_mesh");
+            const fm = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/${f}` });
+            fm.setOptions({ maxNumFaces: 2, refineLandmarks: true, minDetectionConfidence: 0.65, minTrackingConfidence: 0.65 });
+
+            fm.onResults(r => {
+                if (dead) return;
+                const faces = r.multiFaceLandmarks ?? [];
+                const W = cRef.current.width, H = cRef.current.height;
+                setOn(faces.length > 0);
+                setStatus(faces.length > 0 ? "😎 Looking cool!" : "👀 Look at the camera");
+                const { model, occ, renderer, scene, cam } = thRef.current;
+                if (faces.length > 0) {
+                    model.visible = occ.visible = true;
+                    frame(thRef.current, faces[0], W, H, paramsRef.current);
+                } else {
+                    model.visible = occ.visible = false;
+                    renderer.render(scene, cam);
+                }
+            });
+            fmRef.current = fm;
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" } });
+                const v = vRef.current; v.srcObject = stream; await v.play();
+                v.addEventListener("loadedmetadata", () => {
+                    const W = v.videoWidth, H = v.videoHeight;
+                    cRef.current.width = W; cRef.current.height = H;
+                    const { renderer: r, cam: c } = thRef.current;
+                    r.setSize(W, H, false);
+                    c.aspect = W / H;
+                    const dist = H / (2 * Math.tan((FOV * Math.PI) / 360));
+                    c.position.setZ(dist);
+                    c.far = dist * 10;
+                    c.updateProjectionMatrix();
+                    thRef.current.dist = dist;
+                });
+                setStatus("Loading face mesh…");
+                const loop = async () => { if (dead) return; if (v.readyState >= 2) await fm.send({ image: v }); rafRef.current = requestAnimationFrame(loop); };
+                loop();
+            } catch (e) { setStatus(`Camera: ${e.message}`); }
+        })();
+        return () => {
+            dead = true; cancelAnimationFrame(rafRef.current);
+            vRef.current?.srcObject?.getTracks().forEach(t => t.stop());
+            fmRef.current?.close?.(); thRef.current?.renderer?.dispose();
+        };
+    }, []);
+
+    const sliders = [
+        { key: "scale", label: "Size", min: 0.5, max: 2.0, step: 0.01, fmt: v => v.toFixed(2), hint: "Size multiplier on top of auto face-width fit" },
+        { key: "xShift", label: "X offset", min: -200, max: 200, step: 1, fmt: v => `${v}px`, hint: "Manual left/right fine-tune" },
+        { key: "yShift", label: "Y offset", min: -200, max: 200, step: 1, fmt: v => `${v}px`, hint: "Manual up/down fine-tune" },
+        { key: "zDepth", label: "Depth (Z)", min: -300, max: 300, step: 1, fmt: v => `${v}`, hint: "Push glasses toward/away from camera" },
+    ];
+
+    return (
+        <div className="flex flex-row min-h-screen bg-[#0f0f1a] text-white" style={{ gap: "1rem", padding: "1rem" }}>
+
+            {/* ── Left: slider panel ── */}
+            <div className="flex flex-col gap-3 shrink-0" style={{ width: "270px" }}>
+                <div className="text-sm font-bold text-white/80 pb-1 border-b border-white/10">⚙️ Controls</div>
+                {sliders.map(({ key, label, min, max, step, fmt, hint }) => (
+                    <div key={key}>
+                        <div className="flex justify-between items-baseline mb-1">
+                            <span className="text-xs font-medium text-white/70">{label}</span>
+                            <span className="text-xs font-mono text-indigo-300">{fmt(p[key])}</span>
+                        </div>
+                        <input
+                            type="range" min={min} max={max} step={step} value={p[key]}
+                            onChange={e => setP(prev => ({ ...prev, [key]: parseFloat(e.target.value) }))}
+                            className="w-full accent-indigo-400"
+                            style={{ height: "6px" }}
+                        />
+                        <p className="text-xs text-white/30 mt-0.5">{hint}</p>
+                    </div>
+                ))}
+                <button
+                    onClick={() => setP(DEFAULTS)}
+                    className="mt-1 self-start px-4 py-1.5 bg-white/10 hover:bg-white/20 rounded-full text-xs font-medium transition-colors"
+                >
+                    ↺ Reset defaults
+                </button>
+            </div>
+
+            {/* ── Right: camera + photo test ── */}
+            <div className="flex flex-col items-center flex-1 min-w-0">
+                <h1 className="text-2xl font-bold mb-1">😎 Sunglasses Filter</h1>
+                <p className="text-sm text-white/50 mb-4">Three.js · Perspective camera · Vector tracking</p>
+
+                <div className="relative rounded-2xl overflow-hidden w-full" style={{ boxShadow: "0 20px 60px rgba(0,0,0,.7)", maxWidth: "720px" }}>
+                    <video ref={vRef} autoPlay playsInline muted className="block w-full" style={{ transform: "scaleX(-1)" }} />
+                    <canvas ref={cRef} className="absolute inset-0 w-full h-full pointer-events-none" style={{ transform: "scaleX(-1)" }} />
+                </div>
+
+                <div className="mt-4 px-5 py-2.5 bg-white/10 rounded-full text-sm flex items-center gap-2.5">
+                    <span className="w-2.5 h-2.5 rounded-full animate-pulse" style={{ background: on ? "#51cf66" : "#ff6b6b" }} />
+                    {status}
+                </div>
+                <p className="mt-2 text-xs text-white/30 text-center">
+                    Turn your head — far arm hides via face depth mask
+                </p>
+
+                {/* ── Photo test ── */}
+                <div className="mt-4 flex flex-col items-center gap-3 w-full" style={{ maxWidth: "720px" }}>
+                    <label className="cursor-pointer w-full text-center px-5 py-3 bg-indigo-600 hover:bg-indigo-500 rounded-2xl text-sm font-semibold transition-colors">
+                        📷 Test with a photo
+                        <input type="file" accept="image/*" onChange={handlePhotoTest} className="hidden" />
+                    </label>
+                    {testPhotoUrl && (
+                        <div className="flex flex-col items-center gap-2 w-full">
+                            <div className="relative rounded-2xl overflow-hidden w-full" style={{ boxShadow: "0 20px 60px rgba(0,0,0,.7)" }}>
+                                <img ref={testImgRef} src={testPhotoUrl} className="block w-full" />
+                                <canvas ref={testCRef} className="absolute inset-0 w-full h-full pointer-events-none" />
+                            </div>
+                            {testStatus && (
+                                <div className="px-5 py-2.5 bg-white/10 rounded-full text-sm">{testStatus}</div>
+                            )}
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+}
