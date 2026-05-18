@@ -2,11 +2,6 @@
 import { useEffect, useRef, useState } from "react";
 
 // ─── Landmark index groups ─────────────────────────────────────────────────
-const FACE_OVAL = [
-    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
-    397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
-    172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
-];
 
 // Outer lip silhouette (left corner → upper → right corner → lower → back)
 const LIPS_OUTER = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146];
@@ -57,80 +52,58 @@ function densify(pts, spacing) {
 }
 
 // ─── Head-turn yaw helpers ─────────────────────────────────────────────────
-// Mirrors the SunglassFilter yaw formula: raw MediaPipe z is negated to get
-// Three.js depth, so yaw = (L[127].z - L[356].z) * W.  We work in normalised
-// z units directly and scale the thresholds accordingly.
-const YAW_START = 0.004;   // ~5 px at 1280 w – just past dead-centre
-const YAW_FULL  = 0.016;   // ~20 px – eye fully occluded by head profile
-
-/**
- * Returns {rFactor, lFactor} ∈ [0,1].
- * rFactor → how much R_EYE_TOP (display-LEFT eye) should be clipped.
- * lFactor → how much L_EYE_TOP (display-RIGHT eye) should be clipped.
- * Positive yaw = head turning to display-left (landmark 356 goes further back).
- */
-function getYawFactors(L) {
+function getYawFactors(L, yawStart, yawFull) {
     const yaw = L[127].z - L[356].z;
-    const rFactor = Math.max(0, Math.min(1, ( yaw - YAW_START) / (YAW_FULL - YAW_START)));
-    const lFactor = Math.max(0, Math.min(1, (-yaw - YAW_START) / (YAW_FULL - YAW_START)));
+    const rFactor = Math.max(0, Math.min(1, (yaw - yawStart) / (yawFull - yawStart)));
+    const lFactor = Math.max(0, Math.min(1, (-yaw - yawStart) / (yawFull - yawStart)));
     return { rFactor, lFactor };
-}
-
-/**
- * Apply a canvas clip that progressively removes an eye element from its
- * outer corner inward as `factor` goes 0 → 1.
- * clipSide 'right' → outer corner is at maxX (R_EYE in image space).
- * clipSide 'left'  → outer corner is at minX (L_EYE in image space).
- * Returns false when the element is fully hidden (caller should skip drawing).
- * Must be called inside ctx.save() / ctx.restore().
- */
-function applyEyeClip(ctx, pts, W, H, factor, clipSide) {
-    if (factor >= 1) return false;
-    if (factor <= 0) return true;
-
-    const xs  = pts.map(p => p[0]);
-    const minX = Math.min(...xs);
-    const maxX = Math.max(...xs);
-    const pad  = (maxX - minX) * 0.15;
-
-    ctx.beginPath();
-    if (clipSide === 'right') {
-        // Sweep clip boundary from just beyond the outer (right) edge toward the inner edge
-        const clipX = (maxX + pad) + ((minX - pad) - (maxX + pad)) * factor;
-        ctx.rect(0, 0, clipX, H);
-    } else {
-        // Sweep clip boundary from just beyond the outer (left) edge toward the inner edge
-        const clipX = (minX - pad) + ((maxX + pad) - (minX - pad)) * factor;
-        ctx.rect(clipX, 0, W - clipX, H);
-    }
-    ctx.clip();
-    return true;
 }
 
 // ─── Drawing layers ────────────────────────────────────────────────────────
 
 /**
- * FOUNDATION — warm skin-tone radial gradient clipped to the face oval.
- * Evens out skin tone at low opacity so it reads as "airbrushed".
+ * FOUNDATION — overlapping soft elliptical blobs at key face zones.
+ * No face-oval clip at all: every blob fades to transparent at its edge,
+ * so there is never a hard boundary visible when the head turns.
  */
 function drawFoundation(ctx, L, W, H, opacity) {
     if (opacity < 0.01) return;
 
-    const pts = FACE_OVAL.map(i => lp(L, i, W, H));
-    const cx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
-    const cy = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-    const r = Math.max(...pts.map(p => dist(p, [cx, cy]))) * 1.05;
+    const faceW = dist(lp(L, 234, W, H), lp(L, 454, W, H));
 
-    const grd = ctx.createRadialGradient(cx, cy * 0.88, 0, cx, cy, r);
-    grd.addColorStop(0, `rgba(218, 178, 148, ${opacity * 0.14})`);
-    grd.addColorStop(0.55, `rgba(208, 168, 138, ${opacity * 0.11})`);
-    grd.addColorStop(1, `rgba(198, 158, 128, 0)`);
+    // [landmarkIndex, rx / faceW, ry / faceW, peak alpha multiplier]
+    const zones = [
+        [10, 0.46, 0.28, 0.13],   // forehead top
+        [151, 0.40, 0.24, 0.14],   // forehead mid
+        [6, 0.24, 0.20, 0.11],   // nose bridge
+        [152, 0.32, 0.24, 0.12],   // chin
+        [50, 0.30, 0.24, 0.15],   // right cheek apple
+        [280, 0.30, 0.24, 0.15],   // left cheek apple
+        [234, 0.22, 0.20, 0.10],   // right jaw edge
+        [454, 0.22, 0.20, 0.10],   // left jaw edge
+        [226, 0.20, 0.16, 0.09],   // under right eye
+        [446, 0.20, 0.16, 0.09],   // under left eye
+    ];
 
-    ctx.save();
-    tracePath(ctx, pts, true);
-    ctx.fillStyle = grd;
-    ctx.fill();
-    ctx.restore();
+    for (const [idx, rxR, ryR, alphaM] of zones) {
+        const [cx, cy] = lp(L, idx, W, H);
+        const rx = faceW * rxR;
+        const ry = faceW * ryR;
+
+        const grd = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+        grd.addColorStop(0, `rgba(218, 178, 148, ${opacity * alphaM})`);
+        grd.addColorStop(0.45, `rgba(213, 173, 143, ${opacity * alphaM * 0.55})`);
+        grd.addColorStop(1, `rgba(208, 168, 138, 0)`);
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(rx, ry);
+        ctx.beginPath();
+        ctx.arc(0, 0, 1, 0, Math.PI * 2);
+        ctx.fillStyle = grd;
+        ctx.fill();
+        ctx.restore();
+    }
 }
 
 /**
@@ -215,47 +188,66 @@ function drawLipstick(mainCtx, lipCanvas, L, W, H, opacity) {
 }
 
 /**
- * EYELINER — dark smooth stroke tracing the upper lid arc on both eyes,
- * finishing with a short flicked wing that extends the last segment
- * outward and slightly upward.
+ * EYELINER — three layered passes for a kohl/painted look:
+ *   1. Wide, heavily blurred smudge base  (soft shadow depth)
+ *   2. Medium blur mid-line               (painted body)
+ *   3. Sharp precise line on top          (defined edge)
+ * Each pass also draws the flicked wing at matching width/blur.
  */
-function drawEyeliner(ctx, L, W, H, opacity) {
+function drawEyeliner(ctx, L, W, H, opacity, yawStart, yawFull) {
     if (opacity < 0.01) return;
 
+    const { rFactor, lFactor } = getYawFactors(L, yawStart, yawFull);
     const faceW = dist(lp(L, 234, W, H), lp(L, 454, W, H));
-    const lw = Math.max(1, faceW * 0.0062) * (0.5 + opacity * 1.0);
+    const base = Math.max(1, faceW * 0.006);
 
-    const liner = (topIdx) => {
+    const liner = (topIdx, fadeFactor) => {
+        if (fadeFactor >= 1) return;
         const pts = topIdx.map(i => lp(L, i, W, H));
+        const fadeAlpha = 1 - fadeFactor;
 
-        ctx.save();
-        ctx.strokeStyle = `rgba(16, 6, 8, ${0.72 + opacity * 0.28})`;
-        ctx.lineWidth = lw;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        tracePath(ctx, pts);
-        ctx.stroke();
-
-        // Wing: extrapolate last segment, lift tip upward
+        // Pre-compute wing endpoint once
         const last = pts[pts.length - 1];
         const prev = pts[pts.length - 2];
         let dx = last[0] - prev[0], dy = last[1] - prev[1];
         const d = Math.hypot(dx, dy) || 1;
         dx /= d; dy /= d;
-        const wl = faceW * 0.020 * opacity;
+        const wl = faceW * 0.022 * opacity;
         const wx = last[0] + dx * wl;
-        const wy = last[1] + dy * wl - wl * 0.50; // lift
+        const wy = last[1] + dy * wl - wl * 0.50;
 
-        ctx.beginPath();
-        ctx.moveTo(last[0], last[1]);
-        ctx.lineTo(wx, wy);
-        ctx.lineWidth = lw * 0.75; // slightly thinner tip
-        ctx.stroke();
-        ctx.restore();
+        const pass = (blurPx, lineW, passAlpha) => {
+            ctx.save();
+            ctx.globalAlpha = fadeAlpha * passAlpha;
+            ctx.filter = blurPx > 0 ? `blur(${blurPx.toFixed(1)}px)` : 'none';
+            ctx.strokeStyle = 'rgb(8, 3, 5)';
+            ctx.lineWidth = lineW;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+
+            tracePath(ctx, pts);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(last[0], last[1]);
+            ctx.lineTo(wx, wy);
+            ctx.lineWidth = lineW * 0.55;
+            ctx.stroke();
+
+            ctx.filter = 'none';
+            ctx.restore();
+        };
+
+        // Layer 1 — broad smudge
+        pass(base * 2.8, base * 4.5, opacity * 0.20);
+        // Layer 2 — soft body
+        pass(base * 1.0, base * 2.2, opacity * 0.35);
+        // Layer 3 — sharp edge
+        pass(0, base, opacity * 0.72 + 0.28);
     };
 
-    liner(R_EYE_TOP);
-    liner(L_EYE_TOP);
+    liner(R_EYE_TOP, rFactor);
+    liner(L_EYE_TOP, lFactor);
 }
 
 /**
@@ -265,18 +257,23 @@ function drawEyeliner(ctx, L, W, H, opacity) {
  * so inner lashes tilt inward and outer lashes tilt outward, mimicking
  * the natural spread of a real lash line.
  */
-function drawEyelashes(ctx, L, W, H, opacity) {
+function drawEyelashes(ctx, L, W, H, opacity, yawStart, yawFull) {
     if (opacity < 0.01) return;
 
+    const { rFactor, lFactor } = getYawFactors(L, yawStart, yawFull);
     const faceW = dist(lp(L, 234, W, H), lp(L, 454, W, H));
     const spacing = faceW * 0.010; // target gap between adjacent lashes
 
-    const lashes = (topIdx, irisIdx) => {
+    const lashes = (topIdx, irisIdx, fadeFactor) => {
         const iris = lp(L, irisIdx, W, H);
         const raw = topIdx.map(i => lp(L, i, W, H));
         const pts = densify(raw, spacing);
         const total = pts.length;
         const midX = pts.reduce((s, p) => s + p[0], 0) / total;
+
+        ctx.save();
+        if (fadeFactor >= 1) { ctx.restore(); return; }
+        ctx.globalAlpha = 1 - fadeFactor;
 
         pts.forEach((pt, i) => {
             // Unit vector from iris centre to lid point (outward)
@@ -310,20 +307,29 @@ function drawEyelashes(ctx, L, W, H, opacity) {
             ctx.stroke();
             ctx.restore();
         });
+
+        ctx.restore();
     };
 
-    lashes(R_EYE_TOP, R_IRIS);
-    lashes(L_EYE_TOP, L_IRIS);
+    lashes(R_EYE_TOP, R_IRIS, rFactor);
+    lashes(L_EYE_TOP, L_IRIS, lFactor);
 }
 
 // ─── Parameter config ──────────────────────────────────────────────────────
-const PARAMS = [
-    { key: "foundation", label: "Foundation", swatch: "#d4b08c", default: 0.52 },
-    { key: "blush", label: "Blush", swatch: "#d44844", default: 0.62 },
-    { key: "lipstick", label: "Lipstick", swatch: "#911620", default: 0.74 },
-    { key: "eyeliner", label: "Eyeliner", swatch: "#120608", default: 0.80 },
-    { key: "lashes", label: "Lashes", swatch: "#0a0305", default: 0.76 },
+const YAW_PARAMS = [
+    { key: "yawStart", label: "Fade starts", swatch: "#6366f1", default: 0.040, min: 0, max: 0.06, step: 0.001 },
+    { key: "yawFull", label: "Fully hidden", swatch: "#a855f7", default: 0.120, min: 0, max: 0.12, step: 0.001 },
 ];
+
+const PARAMS = [
+    { key: "foundation", label: "Foundation", swatch: "#d4b08c", default: 1.00, min: 0, max: 1, step: 0.01 },
+    { key: "blush", label: "Blush", swatch: "#d44844", default: 1.00, min: 0, max: 1, step: 0.01 },
+    { key: "lipstick", label: "Lipstick", swatch: "#911620", default: 0.15, min: 0, max: 1, step: 0.01 },
+    { key: "eyeliner", label: "Eyeliner", swatch: "#120608", default: 0.80, min: 0, max: 1, step: 0.01 },
+    { key: "lashes", label: "Lashes", swatch: "#0a0305", default: 0.76, min: 0, max: 1, step: 0.01 },
+];
+
+const ALL_PARAMS = [...YAW_PARAMS, ...PARAMS];
 
 // ─── Component ─────────────────────────────────────────────────────────────
 export default function MakeupFilter() {
@@ -333,7 +339,7 @@ export default function MakeupFilter() {
     const faceMeshRef = useRef(null);
     const landmarksRef = useRef(null); // latest landmarks from MediaPipe
     const animRef = useRef(null);
-    const paramsRef = useRef(Object.fromEntries(PARAMS.map(p => [p.key, p.default])));
+    const paramsRef = useRef(Object.fromEntries(ALL_PARAMS.map(p => [p.key, p.default])));
 
     const [params, setParams] = useState(paramsRef.current);
     const [ready, setReady] = useState(false);
@@ -401,8 +407,8 @@ export default function MakeupFilter() {
                         drawFoundation(ctx, L, W, H, p.foundation);
                         drawBlush(ctx, L, W, H, p.blush);
                         drawLipstick(ctx, lipCanvasRef.current, L, W, H, p.lipstick);
-                        drawEyeliner(ctx, L, W, H, p.eyeliner);
-                        drawEyelashes(ctx, L, W, H, p.lashes);
+                        drawEyeliner(ctx, L, W, H, p.eyeliner, p.yawStart, p.yawFull);
+                        drawEyelashes(ctx, L, W, H, p.lashes, p.yawStart, p.yawFull);
                     }
 
                     // 3. Feed raw video (not canvas) to MediaPipe for next frame landmarks
@@ -432,7 +438,7 @@ export default function MakeupFilter() {
     };
 
     const resetAll = () => {
-        const d = Object.fromEntries(PARAMS.map(p => [p.key, p.default]));
+        const d = Object.fromEntries(ALL_PARAMS.map(p => [p.key, p.default]));
         paramsRef.current = d;
         setParams({ ...d });
     };
@@ -506,17 +512,65 @@ export default function MakeupFilter() {
                         </button>
                     </div>
 
-                    {/* Sliders */}
+                    {/* ── Head-turn fade sliders ── */}
+                    <div className="mb-5">
+                        <p className="text-white/30 text-[10px] uppercase tracking-[0.18em] mb-3">Head-turn fade</p>
+                        <div className="grid grid-cols-2 gap-5">
+                            {YAW_PARAMS.map(({ key, label, swatch, min, max, step }) => {
+                                const val = params[key];
+                                const pct = ((val - min) / (max - min)) * 100;
+                                return (
+                                    <div key={key} className="flex flex-col gap-2.5">
+                                        <div className="flex items-center justify-between">
+                                            <div className="flex items-center gap-1.5">
+                                                <span
+                                                    className="w-2 h-2 rounded-full flex-shrink-0 ring-1 ring-white/10"
+                                                    style={{ backgroundColor: swatch }}
+                                                />
+                                                <span className="text-white/55 text-[11px] tracking-wide">{label}</span>
+                                            </div>
+                                            <span className="text-white/25 text-[10px] tabular-nums">{val.toFixed(3)}</span>
+                                        </div>
+                                        <div className="relative h-1.5 bg-white/[0.08] rounded-full">
+                                            <div
+                                                className="absolute left-0 top-0 h-full rounded-full pointer-events-none"
+                                                style={{
+                                                    width: `${pct}%`,
+                                                    background: `linear-gradient(to right, ${swatch}99, ${swatch})`,
+                                                }}
+                                            />
+                                            <input
+                                                type="range"
+                                                min={min} max={max} step={step}
+                                                value={val}
+                                                onChange={e => updateParam(key, parseFloat(e.target.value))}
+                                                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                            />
+                                            <div
+                                                className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full
+                                     bg-white shadow-lg pointer-events-none ring-1 ring-white/20"
+                                                style={{ left: `calc(${pct}% - 7px)` }}
+                                            />
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    <div className="border-t border-white/[0.06] pt-5 mb-5">
+                        <p className="text-white/30 text-[10px] uppercase tracking-[0.18em] mb-3">Makeup</p>
+                    </div>
+
+                    {/* ── Makeup sliders ── */}
                     <div className="grid grid-cols-5 gap-5">
-                        {PARAMS.map(({ key, label, swatch }) => {
+                        {PARAMS.map(({ key, label, swatch, min, max, step }) => {
                             const val = params[key];
-                            const pct = val * 100;
+                            const pct = ((val - min) / (max - min)) * 100;
                             return (
                                 <div key={key} className="flex flex-col gap-2.5">
-                                    {/* Label row */}
                                     <div className="flex items-center justify-between">
                                         <div className="flex items-center gap-1.5">
-                                            {/* Colour swatch */}
                                             <span
                                                 className="w-2 h-2 rounded-full flex-shrink-0 ring-1 ring-white/10"
                                                 style={{ backgroundColor: swatch }}
@@ -525,10 +579,7 @@ export default function MakeupFilter() {
                                         </div>
                                         <span className="text-white/25 text-[10px] tabular-nums">{Math.round(pct)}%</span>
                                     </div>
-
-                                    {/* Track */}
                                     <div className="relative h-1.5 bg-white/[0.08] rounded-full">
-                                        {/* Filled section */}
                                         <div
                                             className="absolute left-0 top-0 h-full rounded-full pointer-events-none"
                                             style={{
@@ -536,15 +587,13 @@ export default function MakeupFilter() {
                                                 background: `linear-gradient(to right, ${swatch}99, ${swatch})`,
                                             }}
                                         />
-                                        {/* Native range input (invisible, full overlay for interaction) */}
                                         <input
                                             type="range"
-                                            min="0" max="1" step="0.01"
+                                            min={min} max={max} step={step}
                                             value={val}
                                             onChange={e => updateParam(key, parseFloat(e.target.value))}
                                             className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
                                         />
-                                        {/* Custom thumb */}
                                         <div
                                             className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full
                                  bg-white shadow-lg pointer-events-none ring-1 ring-white/20"
@@ -559,10 +608,10 @@ export default function MakeupFilter() {
                     {/* Technique footnotes */}
                     <div className="mt-6 pt-5 border-t border-white/[0.06] grid grid-cols-5 gap-4">
                         {[
-                            { label: "Foundation", note: "Radial gradient over face oval" },
+                            { label: "Foundation", note: "Soft blobs at face zones, no hard clip" },
                             { label: "Blush", note: "Elliptical gradient, cheek apples" },
                             { label: "Lipstick", note: "Outer path minus mouth opening" },
-                            { label: "Eyeliner", note: "Upper lid stroke + flicked wing" },
+                            { label: "Eyeliner", note: "3-pass blur: smudge + body + sharp edge" },
                             { label: "Lashes", note: "Bézier curves, sin-envelope length" },
                         ].map(({ label, note }) => (
                             <div key={label}>

@@ -35,15 +35,15 @@ async function initScene(canvas, glbUrl) {
     renderer.outputColorSpace = T.SRGBColorSpace;
     renderer.localClippingEnabled = true;
     renderer.toneMapping = T.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0;
+    renderer.toneMappingExposure = 0.65;
 
     const dist = H / (2 * Math.tan((FOV * Math.PI) / 360));
     const cam = new T.PerspectiveCamera(FOV, W / H, 0.1, dist * 10);
     cam.position.set(0, 0, dist);
 
     const scene = new T.Scene();
-    scene.add(new T.AmbientLight(0xffffff, 1.5));
-    const light = new T.PointLight(0xffffff, 5);
+    scene.add(new T.AmbientLight(0xffffff, 0.8));
+    const light = new T.PointLight(0xffffff, 1.5);
     light.position.set(0, 5, 5);
     scene.add(light);
 

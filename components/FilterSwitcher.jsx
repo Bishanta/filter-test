@@ -7,6 +7,7 @@ const SunglassesFilter = dynamic(() => import("./SunglassFilter"), { ssr: false 
 const MaskFilter = dynamic(() => import("./MaskFilter"), { ssr: false });
 const TouchupFilter = dynamic(() => import("./TouchupFilter"), { ssr: false });
 const MakeupFilter = dynamic(() => import("./MakeupFilter"), { ssr: false });
+const MaskCalibrator = dynamic(() => import("./MaskCalibrator"), { ssr: false });
 
 const FILTERS = [
   { id: "sunglass", label: "Sun Glass", Component: SunglassesFilter },
@@ -14,6 +15,7 @@ const FILTERS = [
   { id: "mask", label: "Mask", Component: MaskFilter },
   { id: "touchup", label: "Touch Up", Component: TouchupFilter },
   { id: "makeup", label: "Make Up", Component: MakeupFilter },
+  { id: "calibrate", label: "Calibrate Mask", Component: MaskCalibrator },
 ];
 
 export default function FilterSwitcher() {

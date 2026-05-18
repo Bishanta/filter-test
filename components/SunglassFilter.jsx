@@ -37,15 +37,15 @@ async function initScene(canvas, glbUrl) {
 
 
     renderer.toneMapping = T.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0; // Adjust this to make it brighter/darker
-    renderer.outputColorSpace = T.SRGBColorSpace; // You already have this, which is good
+    renderer.toneMappingExposure = 0.65;
+    renderer.outputColorSpace = T.SRGBColorSpace;
     const dist = H / (2 * Math.tan((FOV * Math.PI) / 360));
     const cam = new T.PerspectiveCamera(FOV, W / H, 0.1, dist * 10);
     cam.position.set(0, 0, dist);
 
     const scene = new T.Scene();
-    scene.add(new T.AmbientLight(0xffffff, 1.5));
-    const light = new T.PointLight(0xffffff, 5);
+    scene.add(new T.AmbientLight(0xffffff, 0.8));
+    const light = new T.PointLight(0xffffff, 1.5);
     light.position.set(0, 5, 5);
     scene.add(light);
 
@@ -64,6 +64,11 @@ async function initScene(canvas, glbUrl) {
     model.children[0].position.z -= center.z;
 
     model.userData.refWidth = size.x;
+    model.traverse((node) => {
+        if (node.isMesh && node.material) {
+            node.material.envMapIntensity = 0.35;
+        }
+    });
     scene.add(model);
 
     const occGeo = new T.BufferGeometry();
@@ -123,7 +128,6 @@ function updateFrame(state, L, W, H, params) {
 
     // Yaw: positive = face turned to person's left (left temple farther from camera)
     const yaw = rightTemple.z - leftTemple.z;
-    console.log("yaw", yaw.toFixed(1));
     const YAW_START = 5;
     const YAW_FULL = 20;
 
