@@ -6,8 +6,6 @@ const OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
     397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
     172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
 const OCC_IDX = OVAL.flatMap((v, i) => [4, v, OVAL[(i + 1) % OVAL.length]]);
-const FOV = 35;
-const LERP_FACTOR = 0.4;
 
 const PARAM_RANGES = {
     scale: { min: 0.3, max: 3.0, step: 0.05 },
@@ -38,10 +36,10 @@ async function initScene(canvas, glbUrl) {
 
     renderer.toneMapping = T.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.65;
-    renderer.outputColorSpace = T.SRGBColorSpace;
-    const dist = H / (2 * Math.tan((FOV * Math.PI) / 360));
-    const cam = new T.PerspectiveCamera(FOV, W / H, 0.1, dist * 10);
-    cam.position.set(0, 0, dist);
+
+    const cam = new T.OrthographicCamera(-W / 2, W / 2, H / 2, -H / 2, -500, 500);
+    cam.position.set(0, 0, 0);
+    cam.lookAt(0, 0, -1);
 
     const scene = new T.Scene();
     scene.add(new T.AmbientLight(0xffffff, 0.8));
@@ -166,10 +164,10 @@ function updateFrame(state, L, W, H, params) {
     targetPos.add(yAxis.clone().multiplyScalar(params.yShift));
     targetPos.add(zAxis.clone().multiplyScalar(params.zDepth));
 
-    // 5. SMOOTHING (Lerp)
-    model.position.lerp(targetPos, LERP_FACTOR);
-    model.quaternion.slerp(targetQuat, LERP_FACTOR);
-    model.scale.setScalar(T.MathUtils.lerp(model.scale.x, targetScale, LERP_FACTOR));
+    // 5. APPLY (direct — no lag)
+    model.position.copy(targetPos);
+    model.quaternion.copy(targetQuat);
+    model.scale.setScalar(targetScale);
 
     // 6. UPDATE OCCLUDER (Pin to face)
     const posAttr = occ.geometry.attributes.position;
@@ -206,19 +204,58 @@ export default function SunglassesFilter() {
             faceMesh = new mp.FaceMesh({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/${f}` });
             faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
 
+            let lmCurr = null, lmVelocity = null, lmTimestamp = 0;
+            let sending = false;
+
             faceMesh.onResults((res) => {
-                if (active && res.multiFaceLandmarks?.[0]) {
-                    updateFrame(stateRef.current, res.multiFaceLandmarks[0], W, H, paramsRef.current);
+                if (!active) return;
+                const lm = res.multiFaceLandmarks?.[0];
+                if (!lm) { lmCurr = null; lmVelocity = null; sending = false; return; }
+
+                const now = performance.now();
+                if (lmCurr) {
+                    const dt = (now - lmTimestamp) / 1000;
+                    if (dt > 0) {
+                        lmVelocity = lm.map((p, i) => ({
+                            x: (p.x - lmCurr[i].x) / dt,
+                            y: (p.y - lmCurr[i].y) / dt,
+                            z: (p.z - lmCurr[i].z) / dt,
+                        }));
+                    }
                 }
+                lmCurr = lm;
+                lmTimestamp = now;
+                sending = false;
             });
 
-            const loop = async () => {
-                if (active) {
-                    if (videoRef.current.readyState >= 2) await faceMesh.send({ image: videoRef.current });
-                    requestAnimationFrame(loop);
+            const detectLoop = () => {
+                if (!active) return;
+                if (!sending && videoRef.current.readyState >= 2) {
+                    sending = true;
+                    faceMesh.send({ image: videoRef.current });
                 }
+                requestAnimationFrame(detectLoop);
             };
-            loop();
+
+            const renderLoop = () => {
+                if (!active) return;
+                if (lmCurr && stateRef.current) {
+                    let landmarks = lmCurr;
+                    if (lmVelocity) {
+                        const age = Math.min((performance.now() - lmTimestamp) / 1000, 0.1);
+                        landmarks = lmCurr.map((p, i) => ({
+                            x: p.x + lmVelocity[i].x * age,
+                            y: p.y + lmVelocity[i].y * age,
+                            z: p.z + lmVelocity[i].z * age,
+                        }));
+                    }
+                    updateFrame(stateRef.current, landmarks, W, H, paramsRef.current);
+                }
+                requestAnimationFrame(renderLoop);
+            };
+
+            detectLoop();
+            renderLoop();
         };
 
         start();
