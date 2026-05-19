@@ -8,10 +8,10 @@ const OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
 const OCC_IDX = OVAL.flatMap((v, i) => [4, v, OVAL[(i + 1) % OVAL.length]]);
 
 const PARAM_RANGES = {
-    scale: { min: 0.3, max: 3.0, step: 0.05 },
-    xShift: { min: -200, max: 200, step: 1 },
-    yShift: { min: -200, max: 200, step: 1 },
-    zDepth: { min: -300, max: 100, step: 1 },
+    scale: { min: 0.3, max: 3.0, step: 0.01 },
+    xShift: { min: -1.0, max: 1.0, step: 0.01 },
+    yShift: { min: -1.0, max: 1.0, step: 0.01 },
+    zDepth: { min: -1.0, max: 1.0, step: 0.01 },
     xRot: { min: -60, max: 60, step: 0.5 },
 };
 
@@ -81,11 +81,17 @@ function updateFrame(state, L, W, H, params) {
 
     const getV = (i) => new T.Vector3(L[i].x * W - W / 2, -(L[i].y * H - H / 2), -L[i].z * W);
 
+    // landmarks
     const bridge = getV(168);
+    const noseTip = getV(4);
+    const chin = getV(152);
     const leftTemple = getV(127);
     const rightTemple = getV(356);
+    const leftCheek = getV(234);
+    const rightCheek = getV(454);
     const eyeCenter = new T.Vector3().lerpVectors(getV(133), getV(362), 0.5);
 
+    // face basis — temples for direction (anatomically correct for glasses arms)
     const xAxis = new T.Vector3().subVectors(rightTemple, leftTemple).normalize();
     const zAxis = new T.Vector3().subVectors(bridge, eyeCenter).normalize();
     const yAxis = new T.Vector3().crossVectors(zAxis, xAxis).normalize();
@@ -96,33 +102,33 @@ function updateFrame(state, L, W, H, params) {
     const extraRotation = new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), (params.xRot * Math.PI) / 180);
     targetQuat.multiply(extraRotation);
 
-    const faceWidth = leftTemple.distanceTo(rightTemple);
-    const targetScale = (faceWidth / model.userData.refWidth) * params.scale * 0.95;
+    // scale-invariant measurements — cheek-to-cheek is wider & more stable than temple-to-temple
+    const faceWidth = leftCheek.distanceTo(rightCheek);
+    const noseToChin = noseTip.distanceTo(chin);
+    const targetScale = (faceWidth / model.userData.refWidth) * params.scale;
 
-    const cutPoint = bridge.clone().add(zAxis.clone().multiplyScalar(-200));
+    // back-clip plane scales with faceWidth so it stays correct at any distance
+    const cutPoint = bridge.clone().addScaledVector(zAxis, -faceWidth * 0.35);
     const clipPlane = new T.Plane();
     clipPlane.setFromNormalAndCoplanarPoint(zAxis.clone(), cutPoint);
 
-    // Yaw: positive = face turned to person's right (right temple closer to camera)
+    // arm clipping — yaw in world-space Z difference between temples
     const yaw = rightTemple.z - leftTemple.z;
-    const YAW_START = 5;
-    const YAW_FULL = 40;
+    const YAW_START = 5, YAW_FULL = 40;
 
-    // Left arm: hide when face turns right
     const leftFactor = Math.max(0, Math.min(1, (yaw - YAW_START) / (YAW_FULL - YAW_START)));
-    const leftArmPlanePos = leftTemple.clone().add(
-        xAxis.clone().multiplyScalar(T.MathUtils.lerp(-faceWidth * 2, 0, leftFactor))
-    );
-    const leftArmPlane = new T.Plane();
-    leftArmPlane.setFromNormalAndCoplanarPoint(xAxis.clone(), leftArmPlanePos);
-
-    // Right arm: hide when face turns left
     const rightFactor = Math.max(0, Math.min(1, (-yaw - YAW_START) / (YAW_FULL - YAW_START)));
-    const rightArmPlanePos = rightTemple.clone().add(
-        xAxis.clone().multiplyScalar(T.MathUtils.lerp(faceWidth * 2, 0, rightFactor))
-    );
+
+    const leftArmPlane = new T.Plane();
     const rightArmPlane = new T.Plane();
-    rightArmPlane.setFromNormalAndCoplanarPoint(xAxis.clone().negate(), rightArmPlanePos);
+    leftArmPlane.setFromNormalAndCoplanarPoint(
+        xAxis.clone(),
+        leftTemple.clone().addScaledVector(xAxis, T.MathUtils.lerp(-faceWidth * 2, 0, leftFactor))
+    );
+    rightArmPlane.setFromNormalAndCoplanarPoint(
+        xAxis.clone().negate(),
+        rightTemple.clone().addScaledVector(xAxis, T.MathUtils.lerp(faceWidth * 2, 0, rightFactor))
+    );
 
     model.traverse((node) => {
         if (node.isMesh) {
@@ -131,12 +137,12 @@ function updateFrame(state, L, W, H, params) {
         }
     });
 
-    const sinkDepth = faceWidth * 0.1;
+    // position — all offsets proportional to face measurements, scale-invariant at any distance
     const targetPos = bridge.clone();
-    targetPos.add(zAxis.clone().multiplyScalar(-sinkDepth));
-    targetPos.add(xAxis.clone().multiplyScalar(params.xShift));
-    targetPos.add(yAxis.clone().multiplyScalar(params.yShift));
-    targetPos.add(zAxis.clone().multiplyScalar(params.zDepth));
+    targetPos.addScaledVector(zAxis, -faceWidth * 0.05);           // sink into skin
+    targetPos.addScaledVector(xAxis, faceWidth * params.xShift);
+    targetPos.addScaledVector(yAxis, noseToChin * params.yShift);
+    targetPos.addScaledVector(zAxis, faceWidth * params.zDepth);
 
     model.position.copy(targetPos);
     model.quaternion.copy(targetQuat);
@@ -154,7 +160,7 @@ export default function NinjaGlassFilter() {
     const videoRef = useRef();
     const canvasRef = useRef();
     const stateRef = useRef();
-    const paramsRef = useRef({ scale: 1.2, xShift: 0, yShift: 40, zDepth: -100, xRot: 20 });
+    const paramsRef = useRef({ scale: 1.2, xShift: 0.0, yShift: 0.25, zDepth: -0.55, xRot: 20 });
     const [params, setParams] = useState(paramsRef.current);
 
     useEffect(() => {
@@ -182,7 +188,7 @@ export default function NinjaGlassFilter() {
             faceMesh.onResults((res) => {
                 if (!active) return;
                 const lm = res.multiFaceLandmarks?.[0];
-                if (!lm) { lmCurr = null; lmVelocity = null; sending = false; return; }
+                if (!lm) { stateRef.current?.renderer?.clear(); lmCurr = null; lmVelocity = null; sending = false; return; }
 
                 const now = performance.now();
                 if (lmCurr) {

@@ -337,8 +337,7 @@ export default function MakeupFilter() {
     const canvasRef = useRef(null);
     const lipCanvasRef = useRef(null); // offscreen – lipstick masking
     const faceMeshRef = useRef(null);
-    const landmarksRef = useRef(null); // latest landmarks from MediaPipe
-    const animRef = useRef(null);
+const animRef = useRef(null);
     const paramsRef = useRef(Object.fromEntries(ALL_PARAMS.map(p => [p.key, p.default])));
 
     const [params, setParams] = useState(paramsRef.current);
@@ -380,42 +379,70 @@ export default function MakeupFilter() {
                     minDetectionConfidence: 0.7,
                     minTrackingConfidence: 0.7,
                 });
+                let lmCurr = null, lmVelocity = null, lmTimestamp = 0;
+                let sending = false;
+
                 faceMesh.onResults(res => {
-                    // Store latest landmarks – render loop reads them every rAF
-                    landmarksRef.current = res.multiFaceLandmarks?.[0] ?? null;
+                    if (!active) return;
+                    const lm = res.multiFaceLandmarks?.[0] ?? null;
+                    if (!lm) { lmCurr = null; lmVelocity = null; sending = false; return; }
+
+                    const now = performance.now();
+                    if (lmCurr) {
+                        const dt = (now - lmTimestamp) / 1000;
+                        if (dt > 0) {
+                            lmVelocity = lm.map((p, i) => ({
+                                x: (p.x - lmCurr[i].x) / dt,
+                                y: (p.y - lmCurr[i].y) / dt,
+                                z: (p.z - lmCurr[i].z) / dt,
+                            }));
+                        }
+                    }
+                    lmCurr = lm;
+                    lmTimestamp = now;
+                    sending = false;
                 });
                 faceMeshRef.current = faceMesh;
 
                 setReady(true);
 
-                // ── Render loop ──────────────────────────────────────────────────
-                const loop = async () => {
+                const detectLoop = () => {
+                    if (!active) return;
+                    if (!sending && video.readyState >= 2) {
+                        sending = true;
+                        faceMesh.send({ image: video });
+                    }
+                    requestAnimationFrame(detectLoop);
+                };
+
+                const renderLoop = () => {
                     if (!active) return;
                     const ctx = canvasRef.current?.getContext("2d");
-                    if (!ctx || video.readyState < 2) {
-                        animRef.current = requestAnimationFrame(loop);
-                        return;
+                    if (ctx && video.readyState >= 2) {
+                        ctx.drawImage(video, 0, 0, W, H);
+                        if (lmCurr) {
+                            let L = lmCurr;
+                            if (lmVelocity) {
+                                const age = Math.min((performance.now() - lmTimestamp) / 1000, 0.1);
+                                L = lmCurr.map((p, i) => ({
+                                    x: p.x + lmVelocity[i].x * age,
+                                    y: p.y + lmVelocity[i].y * age,
+                                    z: p.z + lmVelocity[i].z * age,
+                                }));
+                            }
+                            const p = paramsRef.current;
+                            drawFoundation(ctx, L, W, H, p.foundation);
+                            drawBlush(ctx, L, W, H, p.blush);
+                            drawLipstick(ctx, lipCanvasRef.current, L, W, H, p.lipstick);
+                            drawEyeliner(ctx, L, W, H, p.eyeliner, p.yawStart, p.yawFull);
+                            drawEyelashes(ctx, L, W, H, p.lashes, p.yawStart, p.yawFull);
+                        }
                     }
-
-                    // 1. Blit raw video frame
-                    ctx.drawImage(video, 0, 0, W, H);
-
-                    // 2. Apply makeup layers (if face detected)
-                    const L = landmarksRef.current;
-                    if (L) {
-                        const p = paramsRef.current;
-                        drawFoundation(ctx, L, W, H, p.foundation);
-                        drawBlush(ctx, L, W, H, p.blush);
-                        drawLipstick(ctx, lipCanvasRef.current, L, W, H, p.lipstick);
-                        drawEyeliner(ctx, L, W, H, p.eyeliner, p.yawStart, p.yawFull);
-                        drawEyelashes(ctx, L, W, H, p.lashes, p.yawStart, p.yawFull);
-                    }
-
-                    // 3. Feed raw video (not canvas) to MediaPipe for next frame landmarks
-                    await faceMesh.send({ image: video });
-                    animRef.current = requestAnimationFrame(loop);
+                    animRef.current = requestAnimationFrame(renderLoop);
                 };
-                loop();
+
+                detectLoop();
+                renderLoop();
             } catch (e) {
                 if (active)
                     setError("Camera access denied — please allow camera permissions and reload.");
