@@ -63,6 +63,11 @@ async function initScene(canvas, glbUrl) {
     model.children[0].position.z -= center.z;
 
     model.userData.refWidth = size.x;
+    model.traverse((node) => {
+        if (node.isMesh && node.material) {
+            node.material.envMapIntensity = 0.35;
+        }
+    });
     scene.add(model);
 
     const occGeo = new T.BufferGeometry();
@@ -188,7 +193,14 @@ export default function NinjaGlassFilter() {
             faceMesh.onResults((res) => {
                 if (!active) return;
                 const lm = res.multiFaceLandmarks?.[0];
-                if (!lm) { stateRef.current?.renderer?.clear(); lmCurr = null; lmVelocity = null; sending = false; return; }
+                if (!lm) {
+                    if (stateRef.current) {
+                        stateRef.current.model.visible = false;
+                        stateRef.current.renderer.clear();
+                    }
+                    lmCurr = null; lmVelocity = null; sending = false; return;
+                }
+                if (stateRef.current) stateRef.current.model.visible = true;
 
                 const now = performance.now();
                 if (lmCurr) {
@@ -249,52 +261,27 @@ export default function NinjaGlassFilter() {
             <div className="relative overflow-hidden rounded-[3rem] border-8 border-white/10 shadow-2xl">
                 <video ref={videoRef} playsInline muted className="scale-x-[-1] w-[800px]" />
                 <canvas ref={canvasRef} className="absolute inset-0 scale-x-[-1] w-full h-full pointer-events-none" />
-
-                {/* Param overlay — top-left row */}
-                <div className="absolute top-3 left-4 flex gap-2">
-                    {Object.entries(params).map(([k, v]) => (
-                        <div key={k} className="flex flex-col bg-black/50 backdrop-blur-sm rounded-lg px-2.5 py-1">
-                            <span className="text-[8px] text-white/40 uppercase tracking-widest leading-none mb-0.5">
-                                {PARAM_LABELS[k]}
-                            </span>
-                            <span className="text-xs font-mono text-white/90 leading-none">
-                                {v.toFixed(2)}
-                            </span>
-                        </div>
-                    ))}
-                </div>
             </div>
 
-            {/* Sliders */}
-            <div className="flex gap-5 mt-6 bg-white/10 px-8 py-5 rounded-3xl backdrop-blur-md">
-                {Object.entries(params).map(([k, v]) => {
-                    const r = PARAM_RANGES[k];
-                    return (
-                        <div key={k} className="flex flex-col items-center gap-1 w-32">
-                            <label className="text-[10px] text-white/50 uppercase tracking-wider">
-                                {PARAM_LABELS[k]}
-                            </label>
-                            <input
-                                type="range"
-                                min={r.min}
-                                max={r.max}
-                                step={r.step}
-                                value={v}
-                                onChange={e => {
-                                    const next = { ...paramsRef.current, [k]: parseFloat(e.target.value) };
-                                    paramsRef.current = next;
-                                    setParams(next);
-                                }}
-                                className="accent-indigo-500 w-full"
-                            />
-                            <div className="flex justify-between w-full mt-0.5">
-                                <span className="text-[9px] text-white/30 font-mono">{r.min}</span>
-                                <span className="text-[9px] text-white/60 font-mono font-semibold">{v.toFixed(2)}</span>
-                                <span className="text-[9px] text-white/30 font-mono">{r.max}</span>
-                            </div>
-                        </div>
-                    );
-                })}
+            <div className="flex gap-6 mt-8 bg-white/10 p-6 rounded-3xl backdrop-blur-md">
+                {Object.keys(params).map(k => (
+                    <div key={k} className="flex flex-col items-center">
+                        <label className="text-[10px] text-white/50 uppercase mb-2">{k}</label>
+                        <input
+                            type="range"
+                            min={PARAM_RANGES[k].min}
+                            max={PARAM_RANGES[k].max}
+                            step={PARAM_RANGES[k].step}
+                            value={params[k]}
+                            onChange={e => {
+                                const next = { ...paramsRef.current, [k]: parseFloat(e.target.value) };
+                                paramsRef.current = next;
+                                setParams(next);
+                            }}
+                            className="accent-indigo-500 w-32"
+                        />
+                    </div>
+                ))}
             </div>
         </div>
     );

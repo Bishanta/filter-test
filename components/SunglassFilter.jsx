@@ -194,7 +194,14 @@ export default function SunglassesFilter() {
             faceMesh.onResults((res) => {
                 if (!active) return;
                 const lm = res.multiFaceLandmarks?.[0];
-                if (!lm) { stateRef.current?.renderer?.clear(); lmCurr = null; lmVelocity = null; sending = false; return; }
+                if (!lm) {
+                    if (stateRef.current) {
+                        stateRef.current.model.visible = false;
+                        stateRef.current.renderer.clear();
+                    }
+                    lmCurr = null; lmVelocity = null; sending = false; return;
+                }
+                if (stateRef.current) stateRef.current.model.visible = true;
 
                 const now = performance.now();
                 if (lmCurr) {
